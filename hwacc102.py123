@@ -1,0 +1,465 @@
+from __future__ import annotations
+
+import argparse
+import json
+import webbrowser
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+from typing import Iterable
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import matplotlib.pyplot as plt
+import pandas as pd
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DATA_DIR = SCRIPT_DIR / "data"
+FIGURES_DIR = SCRIPT_DIR / "figures"
+OUTPUTS_DIR = SCRIPT_DIR / "outputs"
+DEFAULT_DATA_PATH = DATA_DIR / "sec_company_financials.csv"
+
+
+COMPANIES = {
+    "AAPL": {"name": "Apple Inc.", "cik": "0000320193"},
+    "MSFT": {"name": "Microsoft Corporation", "cik": "0000789019"},
+    "NVDA": {"name": "NVIDIA Corporation", "cik": "0001045810"},
+}
+
+METRIC_CONCEPTS = {
+    "revenue": {
+        "duration": True,
+        "concepts": (
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "Revenues",
+            "SalesRevenueNet",
+        ),
+    },
+    "net_income": {
+        "duration": True,
+        "concepts": (
+            "NetIncomeLoss",
+            "ProfitLoss",
+        ),
+    },
+    "assets": {
+        "duration": False,
+        "concepts": ("Assets",),
+    },
+    "equity": {
+        "duration": False,
+        "concepts": (
+            "StockholdersEquity",
+            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+        ),
+    },
+}
+
+
+class FinancialDataError(RuntimeError):
+    """Raised when SEC data cannot be converted into the required dataset."""
+
+
+def configure_stdout() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except AttributeError:
+        pass
+
+
+def ensure_directories() -> None:
+    for path in (DATA_DIR, FIGURES_DIR, OUTPUTS_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def load_sec_company_facts(cik: str, user_agent: str, retries: int = 4) -> dict:
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+    headers = {"User-Agent": user_agent}
+
+    last_error: Exception | None = None
+    for attempt in range(retries):
+        try:
+            request = Request(url, headers=headers)
+            with urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except (HTTPError, URLError, TimeoutError, ConnectionResetError) as exc:
+            last_error = exc
+            time.sleep(1.5 + attempt)
+
+    raise FinancialDataError(f"Could not download SEC data for CIK {cik}: {last_error}")
+
+
+def is_annual_duration(fact: dict) -> bool:
+    start = fact.get("start")
+    end = fact.get("end")
+    if not start or not end:
+        return False
+
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days
+    return 330 <= days <= 380
+
+
+def select_facts_by_period_end(facts: list[dict], duration: bool) -> dict[str, dict]:
+    selected: dict[str, dict] = {}
+
+    for fact in facts:
+        if fact.get("form") != "10-K" or fact.get("val") is None:
+            continue
+        if duration and not is_annual_duration(fact):
+            continue
+        if not duration and fact.get("start") is not None:
+            continue
+
+        period_end = fact.get("end")
+        if not period_end:
+            continue
+
+        current = selected.get(period_end)
+        if current is None or (fact.get("filed") or "") > (current.get("filed") or ""):
+            selected[period_end] = fact
+
+    return selected
+
+
+def choose_best_concept(
+    gaap_facts: dict,
+    candidate_concepts: Iterable[str],
+    *,
+    duration: bool,
+) -> tuple[str, dict[str, dict]]:
+    candidates: list[tuple[str, dict[str, dict]]] = []
+
+    for concept in candidate_concepts:
+        concept_data = gaap_facts.get(concept)
+        if not concept_data:
+            continue
+
+        usd_facts = concept_data.get("units", {}).get("USD")
+        if not usd_facts:
+            continue
+
+        period_map = select_facts_by_period_end(usd_facts, duration)
+        if period_map:
+            candidates.append((concept, period_map))
+
+    if not candidates:
+        raise FinancialDataError(f"None of the candidate concepts had usable USD facts: {candidate_concepts}")
+
+    def score(item: tuple[str, dict[str, dict]]) -> tuple[str, int]:
+        _, period_map = item
+        return max(period_map), len(period_map)
+
+    return max(candidates, key=score)
+
+
+def fetch_sec_financial_data(
+    tickers: Iterable[str],
+    years: int,
+    user_agent: str,
+) -> pd.DataFrame:
+    records: list[dict] = []
+    accessed_at = datetime.now().isoformat(timespec="seconds")
+
+    for raw_ticker in tickers:
+        ticker = raw_ticker.upper().strip()
+        if ticker not in COMPANIES:
+            available = ", ".join(COMPANIES)
+            raise FinancialDataError(f"Ticker {ticker} is not configured. Available tickers: {available}")
+
+        company = COMPANIES[ticker]
+        company_facts = load_sec_company_facts(company["cik"], user_agent=user_agent)
+        gaap_facts = company_facts.get("facts", {}).get("us-gaap", {})
+
+        metric_maps: dict[str, dict[str, dict]] = {}
+        metric_concepts: dict[str, str] = {}
+        for metric, config in METRIC_CONCEPTS.items():
+            concept, period_map = choose_best_concept(
+                gaap_facts,
+                config["concepts"],
+                duration=bool(config["duration"]),
+            )
+            metric_maps[metric] = period_map
+            metric_concepts[metric] = concept
+
+        common_periods = set.intersection(*(set(period_map) for period_map in metric_maps.values()))
+        if not common_periods:
+            raise FinancialDataError(f"No common fiscal periods were found for {ticker}.")
+
+        for period_end in sorted(common_periods)[-years:]:
+            records.append(
+                {
+                    "ticker": ticker,
+                    "company": company["name"],
+                    "cik": company["cik"],
+                    "period_end": period_end,
+                    "revenue": metric_maps["revenue"][period_end]["val"],
+                    "net_income": metric_maps["net_income"][period_end]["val"],
+                    "assets": metric_maps["assets"][period_end]["val"],
+                    "equity": metric_maps["equity"][period_end]["val"],
+                    "revenue_concept": metric_concepts["revenue"],
+                    "net_income_concept": metric_concepts["net_income"],
+                    "assets_concept": metric_concepts["assets"],
+                    "equity_concept": metric_concepts["equity"],
+                    "latest_filing_date": max(
+                        metric_maps["revenue"][period_end].get("filed", ""),
+                        metric_maps["net_income"][period_end].get("filed", ""),
+                        metric_maps["assets"][period_end].get("filed", ""),
+                        metric_maps["equity"][period_end].get("filed", ""),
+                    ),
+                    "source": "SEC Company Facts API",
+                    "source_url": f"https://data.sec.gov/api/xbrl/companyfacts/CIK{company['cik']}.json",
+                    "accessed_at": accessed_at,
+                }
+            )
+
+        time.sleep(0.2)
+
+    if not records:
+        raise FinancialDataError("No SEC records were collected.")
+
+    return pd.DataFrame(records).sort_values(["ticker", "period_end"]).reset_index(drop=True)
+
+
+def load_financial_data(
+    data_path: Path,
+    *,
+    refresh: bool,
+    tickers: list[str],
+    years: int,
+    user_agent: str,
+) -> pd.DataFrame:
+    if refresh or not data_path.exists():
+        data = fetch_sec_financial_data(tickers, years, user_agent)
+        data_path.parent.mkdir(parents=True, exist_ok=True)
+        data.to_csv(data_path, index=False)
+        return data
+
+    return pd.read_csv(data_path, parse_dates=["period_end"])
+
+
+def calculate_ratios(financials: pd.DataFrame) -> pd.DataFrame:
+    data = financials.copy()
+    data["period_end"] = pd.to_datetime(data["period_end"])
+
+    numeric_columns = ["revenue", "net_income", "assets", "equity"]
+    data[numeric_columns] = data[numeric_columns].apply(pd.to_numeric, errors="coerce")
+    data = data.dropna(subset=numeric_columns).sort_values(["ticker", "period_end"])
+
+    data["revenue_growth"] = data.groupby("ticker")["revenue"].pct_change()
+    data["net_income_growth"] = data.groupby("ticker")["net_income"].pct_change()
+    data["profit_margin"] = data["net_income"] / data["revenue"]
+    data["roe"] = data["net_income"] / data["equity"]
+    data["roa"] = data["net_income"] / data["assets"]
+    data["asset_turnover"] = data["revenue"] / data["assets"]
+    return data
+
+
+def latest_rows(ratios: pd.DataFrame) -> pd.DataFrame:
+    return ratios.sort_values(["ticker", "period_end"]).groupby("ticker", as_index=False).tail(1)
+
+
+def format_percent(value: float) -> str:
+    if pd.isna(value):
+        return "n/a"
+    return f"{value:.2%}"
+
+
+def create_latest_ratio_chart(ratios: pd.DataFrame, output_path: Path) -> None:
+    latest = latest_rows(ratios)
+    metrics = ["profit_margin", "roe", "roa"]
+    labels = ["Profit margin", "ROE", "ROA"]
+
+    chart_data = latest.set_index("ticker")[metrics]
+    ax = chart_data.plot(kind="bar", figsize=(10, 6), width=0.78)
+    ax.set_title("Latest Profitability and Efficiency Ratios")
+    ax.set_xlabel("Company")
+    ax.set_ylabel("Ratio")
+    ax.set_xticklabels(ax.get_xticklabels(), rotation=0)
+    ax.legend(labels)
+    ax.grid(axis="y", linestyle="--", alpha=0.45)
+
+    for container in ax.containers:
+        ax.bar_label(container, labels=[format_percent(value) for value in container.datavalues], fontsize=8)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300)
+    plt.close()
+
+
+def create_trend_chart(ratios: pd.DataFrame, output_path: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    max_periods = int(ratios.groupby("ticker").size().max())
+
+    for ticker, group in ratios.groupby("ticker"):
+        group = group.sort_values("period_end")
+        labels = list(range(1, len(group) + 1))
+        axes[0].plot(labels, group["revenue"] / 1_000_000_000, marker="o", label=ticker)
+        axes[1].plot(labels, group["net_income"] / 1_000_000_000, marker="o", label=ticker)
+
+    axes[0].set_title("Revenue Trend")
+    axes[0].set_ylabel("USD billions")
+    axes[1].set_title("Net Income Trend")
+    axes[1].set_ylabel("USD billions")
+
+    for axis in axes:
+        axis.set_xlabel("Recent fiscal period (oldest to newest)")
+        axis.set_xticks(range(1, max_periods + 1))
+        axis.grid(axis="y", linestyle="--", alpha=0.45)
+        axis.legend()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=300)
+    plt.close()
+
+
+def write_summary_report(ratios: pd.DataFrame, output_path: Path) -> None:
+    latest = latest_rows(ratios).sort_values("profit_margin", ascending=False)
+    lines = [
+        "ACC102 Stock Financial Analysis Summary",
+        "=" * 40,
+        "",
+        "Analytical question: Which selected US technology company shows stronger recent profitability and asset efficiency?",
+        "",
+        "Latest-period comparison:",
+    ]
+
+    for _, row in latest.iterrows():
+        lines.append(
+            "- {ticker} ({period}): revenue ${revenue:,.0f}, net income ${net_income:,.0f}, "
+            "profit margin {profit_margin}, ROE {roe}, ROA {roa}, revenue growth {revenue_growth}.".format(
+                ticker=row["ticker"],
+                period=row["period_end"].strftime("%Y-%m-%d"),
+                revenue=row["revenue"],
+                net_income=row["net_income"],
+                profit_margin=format_percent(row["profit_margin"]),
+                roe=format_percent(row["roe"]),
+                roa=format_percent(row["roa"]),
+                revenue_growth=format_percent(row["revenue_growth"]),
+            )
+        )
+
+    lines.extend(
+        [
+            "",
+            "Interpretation:",
+            "The comparison focuses on profitability and efficiency, not investment advice. A higher profit margin shows that more revenue becomes earnings. ROE and ROA indicate how effectively the firm turns equity and assets into profit. Growth rates help show whether recent performance is improving or weakening.",
+        ]
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def open_chart_files(figures_dir: Path) -> None:
+    chart_files = [
+        figures_dir / "latest_ratio_comparison.png",
+        figures_dir / "revenue_net_income_trends.png",
+    ]
+    for chart_file in chart_files:
+        if chart_file.exists():
+            webbrowser.open(chart_file.resolve().as_uri())
+
+
+def run_analysis(
+    *,
+    data_path: Path,
+    refresh: bool,
+    tickers: list[str],
+    years: int,
+    user_agent: str,
+    figures_dir: Path,
+    outputs_dir: Path,
+) -> pd.DataFrame:
+    ensure_directories()
+    raw_data = load_financial_data(
+        data_path,
+        refresh=refresh,
+        tickers=tickers,
+        years=years,
+        user_agent=user_agent,
+    )
+    ratios = calculate_ratios(raw_data)
+
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    ratios_path = outputs_dir / "financial_ratio_results.csv"
+    ratios.to_csv(ratios_path, index=False)
+    create_latest_ratio_chart(ratios, figures_dir / "latest_ratio_comparison.png")
+    create_trend_chart(ratios, figures_dir / "revenue_net_income_trends.png")
+    write_summary_report(ratios, outputs_dir / "analysis_summary.txt")
+    return ratios
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="ACC102 SEC financial ratio analysis project.")
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Download a fresh SEC Company Facts sample and overwrite the local CSV.",
+    )
+    parser.add_argument(
+        "--tickers",
+        nargs="+",
+        default=list(COMPANIES),
+        help="Configured tickers to analyse. Default: AAPL MSFT NVDA.",
+    )
+    parser.add_argument("--years", type=int, default=4, help="Number of recent fiscal periods per company.")
+    parser.add_argument("--data", type=Path, default=DEFAULT_DATA_PATH, help="Path to the local financial dataset.")
+    parser.add_argument("--figures-dir", type=Path, default=FIGURES_DIR, help="Directory for chart PNG files.")
+    parser.add_argument("--outputs-dir", type=Path, default=OUTPUTS_DIR, help="Directory for analysis outputs.")
+    parser.add_argument(
+        "--open-charts",
+        action="store_true",
+        help="Open generated chart PNG files after the analysis finishes.",
+    )
+    parser.add_argument(
+        "--user-agent",
+        default="ACC102 educational data project contact@example.com",
+        help="SEC API user-agent string. Replace with your email for frequent requests.",
+    )
+    return parser
+
+
+def main() -> None:
+    configure_stdout()
+    args = build_parser().parse_args()
+
+    try:
+        ratios = run_analysis(
+            data_path=args.data,
+            refresh=args.refresh,
+            tickers=args.tickers,
+            years=args.years,
+            user_agent=args.user_agent,
+            figures_dir=args.figures_dir,
+            outputs_dir=args.outputs_dir,
+        )
+
+        latest = latest_rows(ratios)
+        print("Analysis completed successfully.")
+        print(f"Rows analysed: {len(ratios)}")
+        print(f"Dataset: {args.data}")
+        print(f"Ratio results: {args.outputs_dir / 'financial_ratio_results.csv'}")
+        print(f"Summary report: {args.outputs_dir / 'analysis_summary.txt'}")
+        print(f"Charts: {args.figures_dir}")
+        if args.open_charts:
+            open_chart_files(args.figures_dir)
+        print("\nLatest ratios:")
+        for _, row in latest.iterrows():
+            print(
+                f"{row['ticker']}: Profit margin {format_percent(row['profit_margin'])}, "
+                f"ROE {format_percent(row['roe'])}, ROA {format_percent(row['roa'])}"
+            )
+    except Exception as exc:
+        print(f"Error: {exc}")
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
